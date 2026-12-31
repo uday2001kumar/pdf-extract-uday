@@ -1,6 +1,8 @@
 import json
+import re
+from pathlib import PurePosixPath
 
-from django.http import HttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
@@ -39,19 +41,27 @@ def _parse_fields(raw_fields):
     return fields_spec
 
 
-@api_view(["POST"])
-def extract_view(request):
+def _prepare_extract(request):
     uploaded_files = request.FILES.getlist("files")
     if not uploaded_files:
-        return Response({"error": "Please upload at least one PDF or ZIP file."}, status=status.HTTP_400_BAD_REQUEST)
+        return None, Response(
+            {"error": "Please upload at least one PDF or ZIP file."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     try:
         fields_spec = _parse_fields(request.POST.get("fields", ""))
     except (json.JSONDecodeError, ValueError) as exc:
-        return Response({"error": f"Invalid fields list: {exc}"}, status=status.HTTP_400_BAD_REQUEST)
+        return None, Response(
+            {"error": f"Invalid fields list: {exc}"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     if not fields_spec:
-        return Response({"error": "Please add at least one field to extract."}, status=status.HTTP_400_BAD_REQUEST)
+        return None, Response(
+            {"error": "Please add at least one field to extract."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
 
     errors = []
     sample_pages_words = None
@@ -59,10 +69,13 @@ def extract_view(request):
     if sample_file is not None:
         sample_name = sample_file.name or "sample.pdf"
         if not sample_name.lower().endswith(".pdf"):
-            return Response({"error": "Sample file must be a PDF."}, status=status.HTTP_400_BAD_REQUEST)
+            return None, Response(
+                {"error": "Sample file must be a PDF."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         sample_bytes = sample_file.read(MAX_PDF_BYTES + 1)
         if len(sample_bytes) > MAX_PDF_BYTES:
-            return Response(
+            return None, Response(
                 {"error": f"Sample PDF exceeds {MAX_PDF_BYTES // (1024 * 1024)} MB."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
@@ -76,21 +89,37 @@ def extract_view(request):
     pdfs, upload_errors = collect_pdfs(uploaded_files)
     errors.extend(upload_errors)
     if not pdfs and errors:
-        return Response({"error": " ".join(errors)}, status=status.HTTP_400_BAD_REQUEST)
+        return None, Response({"error": " ".join(errors)}, status=status.HTTP_400_BAD_REQUEST)
 
     field_names = [spec["name"] for spec in fields_spec]
     columns = ["File", *field_names]
-    rows = []
+    return {
+        "pdfs": pdfs,
+        "field_names": field_names,
+        "columns": columns,
+        "template_rules": template_rules,
+        "template_info": template_info,
+        "errors": errors,
+    }, None
 
-    for filename, pdf_bytes in pdfs:
+
+@api_view(["POST"])
+def extract_view(request):
+    ctx, err_response = _prepare_extract(request)
+    if err_response is not None:
+        return err_response
+
+    rows = []
+    errors = list(ctx["errors"])
+    for filename, pdf_bytes in ctx["pdfs"]:
         try:
             text, tables, pages_words = read_pdf_content(pdf_bytes)
             values = extract_fields(
                 text,
                 tables,
-                field_names,
+                ctx["field_names"],
                 pages_words=pages_words,
-                template_rules=template_rules,
+                template_rules=ctx["template_rules"],
             )
             rows.append([filename, *values])
         except Exception as exc:
@@ -98,12 +127,101 @@ def extract_view(request):
 
     return Response(
         {
-            "columns": columns,
+            "columns": ctx["columns"],
             "rows": rows,
             "errors": errors,
-            "template_info": template_info,
+            "template_info": ctx["template_info"],
         }
     )
+
+
+@api_view(["POST"])
+def extract_stream_view(request):
+    """Stream extraction progress as newline-delimited JSON (NDJSON)."""
+    ctx, err_response = _prepare_extract(request)
+    if err_response is not None:
+        return err_response
+
+    pdfs = ctx["pdfs"]
+    total = len(pdfs)
+    columns = ctx["columns"]
+    field_names = ctx["field_names"]
+    template_rules = ctx["template_rules"]
+    template_info = ctx["template_info"]
+    initial_errors = list(ctx["errors"])
+
+    def event_stream():
+        rows = []
+        errors = list(initial_errors)
+        yield (
+            json.dumps(
+                {
+                    "type": "start",
+                    "total": total,
+                    "columns": columns,
+                    "template_info": template_info,
+                    "errors": initial_errors,
+                }
+            )
+            + "\n"
+        )
+
+        for idx, (filename, pdf_bytes) in enumerate(pdfs, start=1):
+            row = None
+            err_msg = None
+            try:
+                text, tables, pages_words = read_pdf_content(pdf_bytes)
+                values = extract_fields(
+                    text,
+                    tables,
+                    field_names,
+                    pages_words=pages_words,
+                    template_rules=template_rules,
+                )
+                row = [filename, *values]
+                rows.append(row)
+            except Exception as exc:
+                err_msg = f"{filename}: {exc}"
+                errors.append(err_msg)
+
+            event = {
+                "type": "progress",
+                "done": idx,
+                "total": total,
+                "current": filename,
+            }
+            if row is not None:
+                event["row"] = row
+            if err_msg is not None:
+                event["error"] = err_msg
+            yield json.dumps(event) + "\n"
+
+        yield (
+            json.dumps(
+                {
+                    "type": "complete",
+                    "total": total,
+                    "columns": columns,
+                    "rows": rows,
+                    "errors": errors,
+                    "template_info": template_info,
+                }
+            )
+            + "\n"
+        )
+
+    response = StreamingHttpResponse(event_stream(), content_type="application/x-ndjson")
+    response["Cache-Control"] = "no-cache"
+    response["X-Accel-Buffering"] = "no"
+    return response
+
+
+def _sanitize_download_base(raw_name):
+    if not raw_name or not isinstance(raw_name, str):
+        return "details"
+    stem = PurePosixPath(raw_name.replace("\\", "/")).stem.strip()
+    safe = re.sub(r'[^A-Za-z0-9._ \-()]+', "_", stem).strip(" .")
+    return safe[:120] or "details"
 
 
 @api_view(["POST"])
@@ -121,10 +239,12 @@ def export_view(request, kind):
         return Response({"error": "No columns provided to export."}, status=status.HTTP_400_BAD_REQUEST)
 
     try:
-        data, content_type, filename = exporter(columns, rows)
+        data, content_type, _ = exporter(columns, rows)
     except Exception as exc:
         return Response({"error": f"Export failed: {exc}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+    base = _sanitize_download_base(request.data.get("filename"))
+    download_name = f"{base}.{kind.lower()}"
     response = HttpResponse(data, content_type=content_type)
-    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response["Content-Disposition"] = f'attachment; filename="{download_name}"'
     return response
